@@ -95,8 +95,10 @@ weakest:
   vs 20.2-20.9 ms; only 256 chunks exist) and loses on three-letter
   lines (35.8-37.7 ms vs 20.8-26.5 ms).
 - Long-run skipping via the boundary mask: locate runs of 32 or
-  more with `find`/`rfind` on the mask, byte-loop only the stretches
-  between them. On the 900k mixed line 20.2-20.8 ms vs 34.8-35.7 ms
+  more with `find` on the mask, byte-loop only the stretches
+  between them. The mask marks run ends and is used as-is (no
+  shifted copy): the first 31-zero window starts exactly at the
+  long run's first letter, so no backward search is needed. On the 900k mixed line 20.2-20.8 ms vs 34.8-35.7 ms
   plain; on a digit-boundary line built like f08, 26.7-27.1 ms vs
   31.9-32.1 ms; on the single 900k run about 2.6 ms (the periodic
   chunk path is still faster there). On lines with no long runs it
@@ -129,7 +131,15 @@ the sample only chooses speed:
    via the boundary mask: if present, use long-run skipping.
 4. If the probe shows at most two distinct letters, use the 8-byte
    chunk cache with a 512-miss budget, again falling back on
-   exhaustion.
+   exhaustion. Chunks are keyed by the 64-bit integer read from
+   the line (`memoryview` cast), so the hot loop allocates no
+   per-chunk slice and hashes an int; chunk bytes are materialised
+   only on a cache miss. Measured against slice keys on 900k
+   two-letter lines: about 15% faster (38.5 -> 32.9 ms random a/b,
+   36.5 -> 30.8 ms a/b runs, best of 9). The unshifted mask above
+   measured about 4% faster on the long-run shapes (11.8 -> 11.3 ms
+   short/long mix, 10.1 -> 9.7 ms digit-boundary); other shapes
+   were neutral, suite total 177.2 -> 164.2 ms.
 5. Otherwise the byte loop.
 
 Measured on the synthetic suite (ten shapes including an f08-like

@@ -12,7 +12,9 @@ plain standard-library work with no imports beyond os:
   alphabet) reuse cached 256-byte chunk fragments;
 * lines with very long runs skip those runs with a big-integer
   boundary mask and encode only the short stretches between them;
-* two-letter lines reuse cached 8-byte chunk fragments;
+* two-letter lines reuse cached 8-byte chunk fragments, keyed by
+  the chunk read as one 64-bit integer so the hot loop allocates
+  no per-chunk slice;
 * everything else takes a tight byte loop with a piece table.
 
 Every path is exact for every input; the sampling only chooses speed,
@@ -21,6 +23,7 @@ more than a small budget, so a misleading sample costs little.
 """
 
 import os
+import sys
 
 # PIECES[letter][count] is the finished output piece for a run, for
 # counts under 16 (the overwhelming majority).  Index 0 is a sentinel
@@ -148,25 +151,115 @@ def encode_chunked(data, size, miss_budget):
     return b"".join(out)
 
 
+def encode_chunked8(data, miss_budget):
+    """encode_chunked specialised to 8-byte chunks.
+
+    The line is viewed as an array of 64-bit integers, so each
+    chunk is already a hashable cache key: the hot loop allocates
+    no slice per chunk and hashes an int instead of 8 bytes.  The
+    chunk's bytes are materialised only on a cache miss, where the
+    fragment is computed.  A trailing partial chunk (under 8
+    letters) is merged through the same fragment logic once.
+    Returns None past the miss budget, like encode_chunked.
+    """
+    cache = {}
+    out = []
+    append = out.append
+    pieces = PIECES
+    pending_letter = 0
+    pending_count = 0
+    misses = 0
+    full = len(data) // 8 * 8
+    for key in memoryview(data)[:full].cast("Q"):
+        try:
+            first, first_count, middle, last, last_count = cache[key]
+        except KeyError:
+            misses += 1
+            if misses > miss_budget:
+                return None
+            fragment = chunk_fragment(key.to_bytes(8, sys.byteorder))
+            cache[key] = fragment
+            first, first_count, middle, last, last_count = fragment
+        if first == pending_letter:
+            pending_count += first_count
+        else:
+            if pending_count:
+                try:
+                    append(pieces[pending_letter][pending_count])
+                except IndexError:
+                    append(bytes([pending_letter])
+                           + str(pending_count).encode())
+            pending_letter = first
+            pending_count = first_count
+        if middle is not None:
+            try:
+                append(pieces[pending_letter][pending_count])
+            except IndexError:
+                append(bytes([pending_letter])
+                       + str(pending_count).encode())
+            if middle:
+                append(middle)
+            pending_letter = last
+            pending_count = last_count
+    if full < len(data):
+        first, first_count, middle, last, last_count = \
+            chunk_fragment(data[full:])
+        if first == pending_letter:
+            pending_count += first_count
+        else:
+            if pending_count:
+                try:
+                    append(pieces[pending_letter][pending_count])
+                except IndexError:
+                    append(bytes([pending_letter])
+                           + str(pending_count).encode())
+            pending_letter = first
+            pending_count = first_count
+        if middle is not None:
+            try:
+                append(pieces[pending_letter][pending_count])
+            except IndexError:
+                append(bytes([pending_letter])
+                       + str(pending_count).encode())
+            if middle:
+                append(middle)
+            pending_letter = last
+            pending_count = last_count
+    if pending_count:
+        try:
+            append(pieces[pending_letter][pending_count])
+        except IndexError:
+            append(bytes([pending_letter]) + str(pending_count).encode())
+    return b"".join(out)
+
+
 def boundary_mask(data):
-    """One byte per input byte: 1 where a run starts, else 0.
+    """One byte per input byte: 1 where a run ends, else 0.
 
     Reading the line as a little-endian integer and xoring it with
-    itself shifted by one byte leaves a nonzero byte exactly where
-    two neighbouring letters differ; translating those to 1 and
-    shifting the result by one position marks every run start.
-    The big-integer work runs in C over the whole line at once.
+    itself shifted by one byte leaves a nonzero byte at each
+    position whose letter differs from the next one (and at the
+    last position, whose shifted partner is zero); translating
+    those to 1 marks every run end.  The big-integer work runs in
+    C over the whole line at once, and the mask is used as-is: no
+    shifted copy of it is built.
     """
     number = int.from_bytes(data, "little")
     difference = (number ^ (number >> 8)).to_bytes(len(data), "little")
-    return b"\x01" + difference[:-1].translate(TO_BIT)
+    return difference.translate(TO_BIT)
 
 
 def encode_segmented(data):
     """Skip very long runs instead of counting them byte by byte.
 
-    Runs of at least 32 letters are located in the boundary mask
-    with C-level searches; only the short stretches between them go
+    A run of at least 32 letters shows in the mask as at least 31
+    consecutive zeros, and the first such window starts exactly at
+    the run's first letter: zero stretches in the mask are the
+    interiors of runs, separated by ones, so no earlier window can
+    straddle a boundary and the earliest window inside a stretch
+    begins where the stretch does.  The run then ends just after
+    the next 1 in the mask, which always exists because the mask's
+    last byte is 1.  Only the short stretches between long runs go
     through the byte loop.
     """
     size = len(data)
@@ -179,10 +272,8 @@ def encode_segmented(data):
     append = pieces.append
     segment_start = 0
     while found != -1:
-        run_start = mask.rfind(b"\x01", 0, found)
-        run_end = mask.find(b"\x01", found)
-        if run_end == -1:
-            run_end = size
+        run_start = found
+        run_end = mask.find(b"\x01", found + 31) + 1
         if run_start > segment_start:
             append(encode_plain(data[segment_start:run_start]))
         append(bytes([data[run_start]])
@@ -213,7 +304,7 @@ def encode(data):
     if b"\x00" * 31 in boundary_mask(probe):
         return encode_segmented(data)
     if len(set(probe)) <= 2:
-        result = encode_chunked(data, 8, 512)
+        result = encode_chunked8(data, 512)
         if result is not None:
             return result
     return encode_plain(data)
